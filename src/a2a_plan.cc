@@ -218,6 +218,17 @@ A2APlan build_plan(const A2ADims& dims, int mode, int64_t elem_size)
 QKVA2APlan build_qkv_plan(const A2ADims& dims, int64_t elem_size)
 {
     dims.validate();
+    const int64_t row_stride   = checked_mul(dims.head_total(), dims.d, "QKV dense row stride");
+    const int64_t batch_stride = checked_mul(dims.seq_splits.at(dims.rank), row_stride, "QKV dense batch stride");
+    const QKVSourceLayout dense{row_stride, batch_stride};
+    return build_qkv_plan(dims, elem_size, {dense, dense, dense});
+}
+
+QKVA2APlan build_qkv_plan(const A2ADims&                         dims,
+                          int64_t                                elem_size,
+                          const std::array<QKVSourceLayout, 3>& layouts)
+{
+    dims.validate();
     const auto all_equal = [](const std::vector<int64_t>& values) {
         return std::all_of(values.begin(), values.end(), [&](int64_t v) { return v == values.front(); });
     };
@@ -226,6 +237,40 @@ QKVA2APlan build_qkv_plan(const A2ADims& dims, int64_t elem_size)
     }
     if (dims.seq_splits.front() == 0 || dims.head_splits.front() == 0) {
         fail("all_to_all_qkv_4d moves no data: sequence and head shards must be nonzero");
+    }
+
+    const int64_t row_numel = checked_mul(dims.head_total(), dims.d, "QKV source row size");
+    for (size_t source = 0; source < layouts.size(); ++source) {
+        const QKVSourceLayout& layout = layouts[source];
+        if (layout.row_stride < 0 || layout.batch_stride < 0) {
+            fail("QKV source " + std::to_string(source) + " has a negative row or batch stride");
+        }
+
+        // Prove the B/S grid of dense [H,D] rows does not overlap. Sorting the two outer axes by
+        // stride is the ordinary dense-layout test with padding allowed: each next stride must
+        // begin beyond the full span formed by the faster axes.
+        std::array<std::pair<int64_t, int64_t>, 2> axes = {
+            std::make_pair(layout.row_stride, dims.seq_splits[dims.rank]),
+            std::make_pair(layout.batch_stride, dims.b)};
+        std::sort(axes.begin(), axes.end());
+        int64_t span = row_numel;
+        for (const auto& [stride, size] : axes) {
+            if (size <= 1) {
+                continue;
+            }
+            if (stride < span) {
+                fail("QKV source " + std::to_string(source)
+                     + " is internally overlapping: an outer stride is " + std::to_string(stride)
+                     + " elements but the faster axes span " + std::to_string(span));
+            }
+            const int64_t extension = checked_mul(size - 1, stride, "QKV source span");
+            if (extension > std::numeric_limits<int64_t>::max() - span) {
+                fail("QKV source span overflows int64");
+            }
+            span += extension;
+        }
+        checked_mul(layout.row_stride, elem_size, "QKV source row pitch in bytes");
+        checked_mul(layout.batch_stride, elem_size, "QKV source batch pitch in bytes");
     }
 
     QKVA2APlan plan;
@@ -242,6 +287,31 @@ QKVA2APlan build_qkv_plan(const A2ADims& dims, int64_t elem_size)
         fail("internal QKV plan error: an even output does not fill one window plane");
     }
     plan.window_numel = checked_mul(3, plan.plane_numel, "QKV window size");
+
+    const std::vector<int64_t> seq_offset  = dims.seq_offsets();
+    const std::vector<int64_t> head_offset = dims.head_offsets();
+    const int64_t              d_bytes     = checked_mul(dims.d, elem_size, "QKV head size in bytes");
+    for (size_t source = 0; source < layouts.size(); ++source) {
+        const int64_t src_pitch = checked_mul(layouts[source].row_stride, elem_size, "QKV source row pitch");
+        const int64_t src_batch =
+            checked_mul(layouts[source].batch_stride, elem_size, "QKV source batch pitch");
+        for (int p = 0; p < dims.world_size; ++p) {
+            const int64_t row = checked_mul(dims.head_splits[p], d_bytes, "QKV peer row size");
+            CopyOp       op;
+            op.peer       = p;
+            op.src_offset = checked_mul(head_offset[p], d_bytes, "QKV source head offset");
+            op.src_pitch  = src_pitch;
+            op.dst_offset = checked_mul(seq_offset[dims.rank], row, "QKV destination sequence offset");
+            op.dst_pitch  = row;
+            op.width      = row;
+            op.rows       = dims.seq_splits[dims.rank];
+            push_batched(plan.source_ops[source],
+                         op,
+                         dims.b,
+                         src_batch,
+                         checked_mul(dims.seq_total(), row, "QKV destination batch pitch"));
+        }
+    }
     return plan;
 }
 

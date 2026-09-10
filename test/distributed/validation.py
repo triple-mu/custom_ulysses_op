@@ -139,6 +139,12 @@ def main() -> None:
         "k has shape",
         lambda: group.all_to_all_qkv_4d(good, good[:, :-1], good),
     )
+    inner_strided = good[..., ::2]
+    check.raises(
+        "QKV inputs without dense head rows",
+        "dense [heads, head_dim] row",
+        lambda: group.all_to_all_qkv_4d(inner_strided, inner_strided, inner_strided),
+    )
     check.raises(
         "QKV out with two tensors",
         "exactly Q, K and V",

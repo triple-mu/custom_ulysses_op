@@ -158,8 +158,11 @@ class UlyssesGroup:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Scatter heads and gather sequence for separate Q, K and V tensors in one CE epoch.
 
-        All three inputs have the same even-sharded ``(b, s_local, n_global, d)`` geometry. The
-        transport reads three source pointers directly; it does not pack with ``torch.cat``.
+        All three inputs have the same even-sharded ``(b, s_local, n_global, d)`` geometry. Their
+        ``(n_global, d)`` rows must be dense, but sequence-row and batch pitches may contain gaps;
+        fused-projection views with strides ``(s*3*n*d, 3*n*d, d, 1)`` are accepted directly. The
+        transport reads three source pointers and their pitches; it neither calls ``contiguous``
+        nor packs with ``torch.cat``.
 
         ``out=empty_qkv_output(q)`` is the intended steady-state path: Q, K and V are three fully
         contiguous views over one symmetric allocation, and peers write them in place. There is no

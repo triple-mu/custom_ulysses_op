@@ -2,7 +2,8 @@
 
 Target geometry:
     torchrun --standalone --nproc_per_node=8 benchmark/bench_qkv.py \
-        --batch 1 --seq-local 36800 --heads 40 --head-dim 128 --dtype bfloat16
+        --batch 1 --seq-local 36800 --heads 40 --head-dim 128 --dtype bfloat16 \
+        --input-layout fused
 
 ``packed_ce`` starts from an already-packed QKV tensor and leaves the result packed. It isolates
 the current v0.2.1 collective. ``multi_source_ce`` starts from three tensors and returns three
@@ -55,6 +56,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--heads", type=int, default=40, help="global query heads before SP scatter")
     parser.add_argument("--head-dim", type=int, default=128)
     parser.add_argument("--dtype", choices=DTYPES, default="bfloat16")
+    parser.add_argument(
+        "--input-layout",
+        choices=("fused", "contiguous"),
+        default="fused",
+        help="fused reproduces Q/K/V views split from [B,S,3*H*D]",
+    )
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iters", type=int, default=50)
     parser.add_argument("--allow-non-nvlink", action="store_true")
@@ -78,7 +85,20 @@ def main() -> None:
 
     torch.manual_seed(2027 + rank)
     shape = (args.batch, args.seq_local, args.heads, args.head_dim)
-    q, k, v = (torch.randn(shape, dtype=dtype, device=device) for _ in range(3))
+    if args.input_layout == "fused":
+        fused = torch.randn(
+            args.batch,
+            args.seq_local,
+            3 * args.heads * args.head_dim,
+            dtype=dtype,
+            device=device,
+        )
+        q, k, v = (
+            tensor.view(shape)
+            for tensor in fused.split(args.heads * args.head_dim, dim=-1)
+        )
+    else:
+        q, k, v = (torch.randn(shape, dtype=dtype, device=device) for _ in range(3))
     packed = torch.empty(
         args.batch, args.seq_local, args.heads, 3 * args.head_dim, dtype=dtype, device=device
     )
@@ -136,8 +156,10 @@ def main() -> None:
         crossed = 3 * q.nbytes * (ws - 1) / ws
         print(
             f"# B={args.batch} Slocal={args.seq_local} H={args.heads} D={args.head_dim} "
-            f"ws={ws} dtype={args.dtype} crossed={crossed / 2**30:.3f} GiB/rank"
+            f"ws={ws} dtype={args.dtype} input_layout={args.input_layout} "
+            f"crossed={crossed / 2**30:.3f} GiB/rank"
         )
+        print(f"# source strides: q={q.stride()} k={k.stride()} v={v.stride()}")
         print(f"{'path':>20} {'median_ms':>12} {'vs packed CE':>14}")
         for name in ("packed_ce", "multi_source_ce", "packed_usable"):
             print(f"{name:>20} {medians[name]:12.3f} {medians['packed_ce'] / medians[name]:14.3f}x")

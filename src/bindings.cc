@@ -11,6 +11,7 @@
 #include <torch/extension.h>
 #include <torch/library.h>
 
+#include <limits>
 #include <map>
 #include <string>
 #include <tuple>
@@ -650,6 +651,35 @@ void check_qkv_geometry(const at::Tensor& q, const at::Tensor& k, const at::Tens
     }
 }
 
+QKVSourceLayout qkv_source_layout(const at::Tensor& tensor, const char* name)
+{
+    TORCH_CHECK(tensor.dim() == 4, name, " must be 4D, got ", tensor.dim(), " dims");
+    TORCH_CHECK(tensor.stride(3) == 1 && tensor.stride(2) == tensor.size(3),
+                name,
+                " must have a dense [heads, head_dim] row: got strides ",
+                tensor.strides(),
+                " for shape ",
+                tensor.sizes());
+    return {tensor.stride(1), tensor.stride(0)};
+}
+
+int64_t tensor_span_bytes(const at::Tensor& tensor)
+{
+    int64_t span = 1;
+    for (int dim = 0; dim < tensor.dim(); ++dim) {
+        TORCH_CHECK(tensor.stride(dim) >= 0, "QKV inputs with negative strides are not supported");
+        if (tensor.size(dim) <= 1) {
+            continue;
+        }
+        TORCH_CHECK(tensor.stride(dim) <= (std::numeric_limits<int64_t>::max() - span) / (tensor.size(dim) - 1),
+                    "QKV input span overflows int64");
+        span += (tensor.size(dim) - 1) * tensor.stride(dim);
+    }
+    TORCH_CHECK(span <= std::numeric_limits<int64_t>::max() / tensor.element_size(),
+                "QKV input byte span overflows int64");
+    return span * tensor.element_size();
+}
+
 QKVCall prepare_qkv(const c10::intrusive_ptr<UlyssesGroup>& group,
                     const at::Tensor&                       q,
                     const at::Tensor&                       k,
@@ -670,8 +700,10 @@ QKVCall prepare_qkv(const c10::intrusive_ptr<UlyssesGroup>& group,
                 "all_to_all_qkv_4d does not support autograd; use three all_to_all_4d calls when gradients are needed");
 
     QKVCall call;
-    call.x    = {q.contiguous(), k.contiguous(), v.contiguous()};
-    call.plan = &group->qkv_plan(call.x[0].sizes(), call.x[0].scalar_type());
+    call.x = {q, k, v};
+    const std::array<QKVSourceLayout, 3> layouts = {
+        qkv_source_layout(q, "q"), qkv_source_layout(k, "k"), qkv_source_layout(v, "v")};
+    call.plan = &group->qkv_plan(call.x[0].sizes(), call.x[0].scalar_type(), layouts);
     const int64_t plane_bytes = call.plan->plane_numel * call.x[0].element_size();
 
     if (out.has_value()) {
@@ -748,7 +780,7 @@ QKVCall prepare_qkv(const c10::intrusive_ptr<UlyssesGroup>& group,
     const void*   base  = reinterpret_cast<const void*>(call.win->peer_ptrs[group->rank()]);
     const int64_t bytes = call.win->tensor.nbytes();
     for (int plane = 0; plane < 3; ++plane) {
-        TORCH_CHECK(!intervals_overlap(call.x[plane].data_ptr(), call.x[plane].nbytes(), base, bytes),
+        TORCH_CHECK(!intervals_overlap(call.x[plane].data_ptr(), tensor_span_bytes(call.x[plane]), base, bytes),
                     "input ",
                     "qkv"[plane],
                     " overlaps the window this call fills");
@@ -772,7 +804,7 @@ void transfer_qkv_on_stream(const c10::intrusive_ptr<UlyssesGroup>& group,
         call.x[0].data_ptr(), call.x[1].data_ptr(), call.x[2].data_ptr()};
     launch_a2a_qkv_ce(srcs,
                       call.win->peer_ptrs,
-                      call.plan->tensor,
+                      *call.plan,
                       call.plan->plane_numel * call.x[0].element_size(),
                       group->xfer_stream(),
                       rank,
@@ -841,7 +873,9 @@ std::vector<at::Tensor> all_to_all_qkv_4d_meta(const c10::intrusive_ptr<UlyssesG
                                                const at::Tensor&                       v)
 {
     check_qkv_geometry(q, k, v);
-    const QKVA2APlan& plan = group->qkv_plan(q.sizes(), q.scalar_type());
+    const std::array<QKVSourceLayout, 3> layouts = {
+        qkv_source_layout(q, "q"), qkv_source_layout(k, "k"), qkv_source_layout(v, "v")};
+    const QKVA2APlan& plan = group->qkv_plan(q.sizes(), q.scalar_type(), layouts);
     return {at::empty(plan.tensor.output_shape, q.options()),
             at::empty(plan.tensor.output_shape, q.options()),
             at::empty(plan.tensor.output_shape, q.options())};
@@ -880,7 +914,17 @@ std::vector<at::Tensor> empty_qkv_output(const c10::intrusive_ptr<UlyssesGroup>&
     require_cuda(like);
     require_group_device(*group, like);
     const at::cuda::CUDAGuard guard(like.device());
-    const QKVA2APlan&         plan = group->qkv_plan(like.sizes(), like.scalar_type());
+    TORCH_CHECK(like.dim() == 4, "like must be 4D, got ", like.dim(), " dims");
+    TORCH_CHECK(like.size(2) == 0
+                    || like.size(3) <= std::numeric_limits<int64_t>::max() / like.size(2),
+                "QKV dense row stride overflows int64");
+    const int64_t row_stride   = like.size(2) * like.size(3);
+    TORCH_CHECK(like.size(1) == 0
+                    || row_stride <= std::numeric_limits<int64_t>::max() / like.size(1),
+                "QKV dense batch stride overflows int64");
+    const int64_t batch_stride = like.size(1) * row_stride;
+    const QKVSourceLayout dense{row_stride, batch_stride};
+    const QKVA2APlan& plan = group->qkv_plan(like.sizes(), like.scalar_type(), {dense, dense, dense});
     return group->make_qkv_output(
         plan.tensor.output_shape, like.scalar_type(), plan.plane_numel, plan.window_numel);
 }

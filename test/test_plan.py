@@ -49,6 +49,29 @@ def build_qkv_plan(b, s_local, h_global, d, rank, world_size, elem_size):
     }
 
 
+def build_qkv_strided_plan(
+    b, s_local, h_global, d, rank, world_size, elem_size, source_strides
+):
+    output_shape, plane_numel, window_numel, ops = (
+        torch.ops.fast_ulysses.qkv_strided_plan_debug(
+            b,
+            s_local,
+            h_global,
+            d,
+            rank,
+            world_size,
+            elem_size,
+            source_strides,
+        )
+    )
+    return {
+        "output_shape": list(output_shape),
+        "plane_numel": int(plane_numel),
+        "window_numel": int(window_numel),
+        "source_ops": [source_ops.numpy() for source_ops in ops],
+    }
+
+
 def apply_ops(ops, src, dst):
     for (
         _peer,
@@ -89,7 +112,8 @@ def run_qkv_plan(inputs, plans):
         plane_bytes = plan["plane_numel"] * elem_size
         for plane, tensor in enumerate(inputs[src_rank]):
             src = tensor.reshape(-1).view(np.uint8)
-            for op in plan["ops"]:
+            source_ops = plan.get("source_ops", [plan["ops"]] * 3)[plane]
+            for op in source_ops:
                 shifted = op.copy()
                 shifted[2] += plane * plane_bytes
                 apply_ops([shifted], src, windows[op[0]])
@@ -235,6 +259,83 @@ def test_qkv_target_geometry_plan_only():
     assert plan["plane_numel"] == 188_416_000
     assert plan["window_numel"] == 565_248_000
     assert plan["ops"].shape == (8, 10)
+
+
+def test_qkv_distinct_row_and_batch_pitches():
+    """Each source's real pitches drive its copies; no packed/contiguous source is assumed."""
+    b, s_local, world_size, h_local, d = 2, 5, 4, 2, 4
+    h_global = h_local * world_size
+    row_numel = h_global * d
+    layouts = [
+        [3 * row_numel, s_local * 3 * row_numel],
+        [4 * row_numel, s_local * 4 * row_numel + row_numel],
+        [5 * row_numel, s_local * 5 * row_numel],
+    ]
+    dtype = np.float32
+    itemsize = np.dtype(dtype).itemsize
+
+    inputs = []
+    raw_inputs = []
+    value = 1
+    for rank in range(world_size):
+        logical_sources = []
+        raw_sources = []
+        for row_stride, batch_stride in layouts:
+            span = (b - 1) * batch_stride + (s_local - 1) * row_stride + row_numel
+            storage = np.zeros(span, dtype=dtype)
+            view = np.lib.stride_tricks.as_strided(
+                storage,
+                shape=(b, s_local, h_global, d),
+                strides=(batch_stride * itemsize, row_stride * itemsize, d * itemsize, itemsize),
+            )
+            values = np.arange(value, value + view.size, dtype=dtype).reshape(view.shape)
+            view[...] = values
+            value += view.size
+            logical_sources.append(view)
+            raw_sources.append(storage)
+        inputs.append(tuple(logical_sources))
+        raw_inputs.append(tuple(raw_sources))
+
+    plans = [
+        build_qkv_strided_plan(
+            b, s_local, h_global, d, rank, world_size, itemsize, layouts
+        )
+        for rank in range(world_size)
+    ]
+    windows = [np.zeros(plan["window_numel"] * itemsize, dtype=np.uint8) for plan in plans]
+    for src_rank, plan in enumerate(plans):
+        plane_bytes = plan["plane_numel"] * itemsize
+        for plane, storage in enumerate(raw_inputs[src_rank]):
+            src = storage.view(np.uint8)
+            for op in plan["source_ops"][plane]:
+                shifted = op.copy()
+                shifted[2] += plane * plane_bytes
+                apply_ops([shifted], src, windows[op[0]])
+
+    for rank, plan in enumerate(plans):
+        plane_bytes = plan["plane_numel"] * itemsize
+        for plane in range(3):
+            got = windows[rank][plane * plane_bytes : (plane + 1) * plane_bytes]
+            got = got.view(dtype).reshape(plan["output_shape"])
+            want = reference_scatter_head(
+                [inputs[src_rank][plane] for src_rank in range(world_size)], [h_local] * world_size
+            )[rank]
+            np.testing.assert_array_equal(got, want, err_msg=f"rank {rank} source {plane}")
+            np.testing.assert_array_equal(
+                got.reshape(-1).view(np.uint8),
+                want.reshape(-1).view(np.uint8),
+                err_msg=f"raw bytes rank {rank} source {plane}",
+            )
+
+    # Sources 0/2 have expressible batch pitches and fuse B into depth=2. Source 1's padded batch
+    # pitch cannot be represented by cudaMemcpy3D, so it emits one 2D op per batch and peer.
+    first = plans[0]["source_ops"]
+    assert [len(ops) for ops in first] == [world_size, b * world_size, world_size]
+    assert set(first[0][:, 3]) == {layouts[0][0] * itemsize}
+    assert set(first[1][:, 3]) == {layouts[1][0] * itemsize}
+    assert set(first[2][:, 3]) == {layouts[2][0] * itemsize}
+    assert set(first[0][:, 7]) == {b}
+    assert set(first[1][:, 7]) == {1}
 
 
 @pytest.mark.parametrize(

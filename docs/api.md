@@ -109,6 +109,12 @@ inputs must have the same `(b, s_local, n_global, d)` shape, dtype and device; s
 are evenly sharded and `n_global % ws == 0`. The ordinary dtype, 16-byte head alignment, topology,
 window-lifecycle and collective ordering contracts apply.
 
+Each input must have a dense inner `[n_global,d]` row (`stride(-1) == 1`, `stride(-2) == d`) and a
+non-overlapping outer B/S grid. Its sequence-row and batch pitches may be larger than dense. In
+particular, Q/K/V views split from `[B,S,3*n_global*d]` have strides
+`(S*3*n_global*d, 3*n_global*d, d, 1)` and are read directly. The three actual pitch pairs are part
+of the cached plan; no `contiguous()` or TensorIterator materialization runs before the CE copies.
+
 The implementation passes **three source pointers** to one CE launch. It reuses the mode-0 pitched
 plan three times, shifting each destination by one dense output plane. One symmetric allocation is
 laid out as `[all Q][all K][all V]`, so each result is independently contiguous. The three transfers

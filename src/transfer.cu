@@ -68,10 +68,10 @@ void set_ce_fault(int64_t delay_us)
 namespace {
 
 void launch_a2a_ce_multi(const void* const*            srcs,
+                         const std::vector<CopyOp>*     source_ops,
                          int                            source_count,
                          int64_t                        plane_bytes,
                          const std::vector<uint64_t>&   peer_ptrs,
-                         const A2APlan&                 plan,
                          cudaStream_t                   xfer,
                          int                            rank,
                          cudaStream_t                   stream)
@@ -92,7 +92,7 @@ void launch_a2a_ce_multi(const void* const*            srcs,
     auto emit = [&](int p, cudaStream_t on) {
         for (int source = 0; source < source_count; ++source) {
             const uint8_t* src_bytes = static_cast<const uint8_t*>(srcs[source]);
-            for (const CopyOp& op : plan.ops) {
+            for (const CopyOp& op : source_ops[source]) {
                 if (op.peer == p) {
                     issue_copy(reinterpret_cast<uint8_t*>(peer_ptrs[p]) + source * plane_bytes + op.dst_offset,
                                src_bytes + op.src_offset,
@@ -144,18 +144,25 @@ void launch_a2a_ce(const void*                  src,
                    cudaStream_t                 stream)
 {
     const void* srcs[] = {src};
-    launch_a2a_ce_multi(srcs, 1, 0, peer_ptrs, plan, xfer, rank, stream);
+    launch_a2a_ce_multi(srcs, &plan.ops, 1, 0, peer_ptrs, xfer, rank, stream);
 }
 
 void launch_a2a_qkv_ce(const std::array<const void*, 3>& srcs,
                        const std::vector<uint64_t>&      peer_ptrs,
-                       const A2APlan&                    plan,
+                       const QKVA2APlan&                 plan,
                        int64_t                           plane_bytes,
                        cudaStream_t                      xfer,
                        int                               rank,
                        cudaStream_t                      stream)
 {
-    launch_a2a_ce_multi(srcs.data(), static_cast<int>(srcs.size()), plane_bytes, peer_ptrs, plan, xfer, rank, stream);
+    launch_a2a_ce_multi(srcs.data(),
+                        plan.source_ops.data(),
+                        static_cast<int>(srcs.size()),
+                        plane_bytes,
+                        peer_ptrs,
+                        xfer,
+                        rank,
+                        stream);
 }
 
 }  // namespace ulysses

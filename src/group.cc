@@ -142,6 +142,17 @@ bool UlyssesGroup::PlanKey::operator<(const PlanKey& o) const
     return std::tie(sizes, seq, head, mode, dtype) < std::tie(o.sizes, o.seq, o.head, o.mode, o.dtype);
 }
 
+bool UlyssesGroup::QKVPlanKey::operator<(const QKVPlanKey& o) const
+{
+    if (geometry < o.geometry) {
+        return true;
+    }
+    if (o.geometry < geometry) {
+        return false;
+    }
+    return strides < o.strides;
+}
+
 UlyssesGroup::UlyssesGroup(std::string group_name, int64_t rank, int64_t world_size, int64_t device_index):
     group_name_(std::move(group_name)),
     rank_(static_cast<int>(rank)),
@@ -195,12 +206,17 @@ const A2APlan& UlyssesGroup::plan(at::IntArrayRef                            siz
         .first->second;
 }
 
-const QKVA2APlan& UlyssesGroup::qkv_plan(at::IntArrayRef sizes, at::ScalarType dtype)
+const QKVA2APlan& UlyssesGroup::qkv_plan(at::IntArrayRef                            sizes,
+                                         at::ScalarType                             dtype,
+                                         const std::array<QKVSourceLayout, 3>& layouts)
 {
-    PlanKey key;
-    key.sizes = sizes.vec();
-    key.mode  = kScatterHead;
-    key.dtype = dtype;
+    QKVPlanKey key;
+    key.geometry.sizes = sizes.vec();
+    key.geometry.mode  = kScatterHead;
+    key.geometry.dtype = dtype;
+    for (size_t source = 0; source < layouts.size(); ++source) {
+        key.strides[source] = {layouts[source].row_stride, layouts[source].batch_stride};
+    }
 
     auto it = qkv_plans_.find(key);
     if (it != qkv_plans_.end()) {
@@ -213,7 +229,8 @@ const QKVA2APlan& UlyssesGroup::qkv_plan(at::IntArrayRef sizes, at::ScalarType d
     // dtype, alignment and H % world_size checks; build_qkv_plan pins the three-plane layout.
     const A2ADims dims = make_dims(sizes, dtype, kScatterHead, world_size_, rank_, std::nullopt, std::nullopt);
     return qkv_plans_
-        .emplace(std::move(key), build_qkv_plan(dims, static_cast<int64_t>(c10::elementSize(dtype))))
+        .emplace(std::move(key),
+                 build_qkv_plan(dims, static_cast<int64_t>(c10::elementSize(dtype)), layouts))
         .first->second;
 }
 

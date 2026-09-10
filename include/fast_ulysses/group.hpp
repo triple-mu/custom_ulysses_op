@@ -7,6 +7,7 @@
 /// (`c10d::symmetric_memory::empty_strided_p2p` + `rendezvous`), which is the same mechanism
 /// torch's own `symm_mem.empty()` uses and is available unchanged from torch 2.10 on.
 #include <c10/cuda/CUDAStream.h>
+#include <array>
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <map>
@@ -80,7 +81,9 @@ public:
                         const std::optional<std::vector<int64_t>>& head_splits);
 
     /// @brief Cached plan for the synchronous, even-sharded, three-source Q/K/V exchange.
-    const QKVA2APlan& qkv_plan(at::IntArrayRef sizes, at::ScalarType dtype);
+    const QKVA2APlan& qkv_plan(at::IntArrayRef                            sizes,
+                               at::ScalarType                             dtype,
+                               const std::array<QKVSourceLayout, 3>& layouts);
 
     /// @brief This group's window for `role`, allocated on first use and grown when a call needs
     /// more than the last one did. COLLECTIVE when it allocates.
@@ -173,6 +176,12 @@ private:
         bool                                operator<(const PlanKey& o) const;
     };
 
+    struct QKVPlanKey {
+        PlanKey geometry;
+        std::array<std::array<int64_t, 2>, 3> strides;  // [source][row,batch]
+        bool operator<(const QKVPlanKey& o) const;
+    };
+
     /// Allocate `numel` elements of symmetric memory, rendezvous, and clear the handshake region.
     Window allocate(int64_t numel, at::ScalarType dtype);
 
@@ -182,7 +191,7 @@ private:
     bool         destroyed_ = false;
 
     std::map<PlanKey, A2APlan>                           plans_;
-    std::map<PlanKey, QKVA2APlan>                        qkv_plans_;
+    std::map<QKVPlanKey, QKVA2APlan>                     qkv_plans_;
     std::map<std::pair<int64_t, at::ScalarType>, Window> windows_;
     std::map<const void*, Window>                        owned_;  // handed to callers, by address
 

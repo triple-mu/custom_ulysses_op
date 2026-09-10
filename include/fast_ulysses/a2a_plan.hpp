@@ -4,6 +4,7 @@
 // (test/test_plan.py replays
 // a plan over numpy buffers). UNEVEN splits are the general case -- even splits are just
 // seq_splits = [s/P]*P and head_splits = [n/P]*P -- so there is a single code path to get right.
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -65,8 +66,18 @@ struct A2APlan {
 // name the same three dense regions in every symmetric allocation.
 struct QKVA2APlan {
     A2APlan tensor;
+    // One addressing list per source. Destination fields are identical; source pitches/slices
+    // reflect that tensor's actual 4D strides, so fused-projection views need no materialization.
+    std::array<std::vector<CopyOp>, 3> source_ops;
     int64_t plane_numel  = 0;  // one dense [b, s_global, h_local, d] result
     int64_t window_numel = 0;  // three planes in one symmetric allocation
+};
+
+// Element strides between sequence rows and batches for one [b,s,h,d] source. The inner [h,d]
+// row is dense by contract; these are the only two pitches the CE plan has to vary.
+struct QKVSourceLayout {
+    int64_t row_stride   = 0;
+    int64_t batch_stride = 0;
 };
 
 // One plan serves both entry points: `ops` covers all world_size destinations, so this rank's own
@@ -78,5 +89,8 @@ A2APlan build_plan(const A2ADims& dims, int mode, int64_t elem_size);
 // equal sequence and head splits: a rank-independent plane stride is what lets Q, K and V be
 // individually contiguous views of one backing allocation with no unpack pass.
 QKVA2APlan build_qkv_plan(const A2ADims& dims, int64_t elem_size);
+QKVA2APlan build_qkv_plan(const A2ADims&                         dims,
+                          int64_t                                elem_size,
+                          const std::array<QKVSourceLayout, 3>& layouts);
 
 }  // namespace ulysses

@@ -33,7 +33,29 @@ def main() -> None:
     failed = 0
     for dtype in (torch.float16, torch.bfloat16):
         shape = (2, 17, 3 * ws, 128)
-        q, k, v = (torch.randn(shape, dtype=dtype, device=dev) for _ in range(3))
+        if dtype == torch.bfloat16:
+            # The C3 model shape: three disjoint views of a fused projection row. Their [H,D]
+            # rows are dense but consecutive sequence rows are 3*H*D apart.
+            fused = torch.randn(
+                shape[0], shape[1], 3 * shape[2] * shape[3], dtype=dtype, device=dev
+            )
+            q, k, v = (
+                tensor.view(shape)
+                for tensor in fused.split(shape[2] * shape[3], dim=-1)
+            )
+            layout = "fused"
+            expected_stride = (
+                shape[1] * 3 * shape[2] * shape[3],
+                3 * shape[2] * shape[3],
+                shape[3],
+                1,
+            )
+            if any(tensor.stride() != expected_stride for tensor in (q, k, v)):
+                failed += 1
+                print(f"FAIL rank={rank}: fused Q/K/V strides were not reproduced", flush=True)
+        else:
+            q, k, v = (torch.randn(shape, dtype=dtype, device=dev) for _ in range(3))
+            layout = "contiguous"
         packed = torch.cat((q, k, v), dim=-1)
         packed_out = group.empty_output(packed)
         out = group.empty_qkv_output(q)
@@ -49,7 +71,10 @@ def main() -> None:
         )
         if not layout_ok:
             failed += 1
-            print(f"FAIL rank={rank} dtype={dtype}: Q/K/V are not three contiguous backing planes")
+            print(
+                f"FAIL rank={rank} dtype={dtype} layout={layout}: "
+                "Q/K/V are not three contiguous backing planes"
+            )
 
         # Repeated calls exercise reuse of the same window. New values prevent a stale plane from
         # comparing equal, and sampling this owned window proves one barrier epoch covers all 3.
@@ -69,14 +94,16 @@ def main() -> None:
                 if not torch.equal(actual, want) or not raw_equal(actual, want):
                     failed += 1
                     print(
-                        f"FAIL rank={rank} dtype={dtype} iteration={iteration} plane={plane}: "
+                        f"FAIL rank={rank} dtype={dtype} layout={layout} iteration={iteration} "
+                        f"plane={plane}: "
                         "packed/multi-source parity",
                         flush=True,
                     )
             if e1 - e0 != 2:
                 failed += 1
                 print(
-                    f"FAIL rank={rank} dtype={dtype} iteration={iteration}: epoch moved "
+                    f"FAIL rank={rank} dtype={dtype} layout={layout} iteration={iteration}: "
+                    f"epoch moved "
                     f"{e1 - e0}, expected 2",
                     flush=True,
                 )
@@ -87,7 +114,10 @@ def main() -> None:
         for plane, (actual, want) in enumerate(zip(plain, expected, strict=True)):
             if not actual.is_contiguous() or not torch.equal(actual, want) or not raw_equal(actual, want):
                 failed += 1
-                print(f"FAIL rank={rank} dtype={dtype} plain plane={plane}", flush=True)
+                print(
+                    f"FAIL rank={rank} dtype={dtype} layout={layout} plain plane={plane}",
+                    flush=True,
+                )
 
         # The owned output fixes all destination addresses and the shape has been warmed, so the
         # complete three-source call is capturable as one CUDA graph node sequence. The device-side
@@ -119,13 +149,17 @@ def main() -> None:
             ):
                 failed += 1
                 print(
-                    f"FAIL rank={rank} dtype={dtype}: CUDA graph replay parity/epoch "
+                    f"FAIL rank={rank} dtype={dtype} layout={layout}: "
+                    f"CUDA graph replay parity/epoch "
                     f"(delta={e1 - e0})",
                     flush=True,
                 )
         except Exception as exc:  # noqa: BLE001 -- capture failure itself is the assertion
             failed += 1
-            print(f"FAIL rank={rank} dtype={dtype}: CUDA graph capture: {exc}", flush=True)
+            print(
+                f"FAIL rank={rank} dtype={dtype} layout={layout}: CUDA graph capture: {exc}",
+                flush=True,
+            )
 
     verdict = torch.tensor([failed], device=dev)
     dist.all_reduce(verdict)

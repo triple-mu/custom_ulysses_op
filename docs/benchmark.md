@@ -333,8 +333,13 @@ The target command is:
 
 ```bash
 torchrun --standalone --nproc_per_node=8 benchmark/bench_qkv.py \
-  --batch 1 --seq-local 36800 --heads 40 --head-dim 128 --dtype bfloat16
+  --batch 1 --seq-local 36800 --heads 40 --head-dim 128 --dtype bfloat16 \
+  --input-layout fused
 ```
+
+`--input-layout fused` allocates `[B,S,3*H*D]` and passes Q/K/V views whose strides are
+`(S*3*H*D, 3*H*D, D, 1)`, reproducing the fused-projection model inputs. Use
+`--input-layout contiguous` for the original transport microbenchmark.
 
 Use `--allow-non-nvlink` only to exercise the script on a topology the constructor normally
 refuses. Before reporting timings, it requires all ranks to pass per-plane `torch.equal`, raw-byte
