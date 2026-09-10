@@ -65,15 +65,18 @@ void set_ce_fault(int64_t delay_us)
     g_fault_delay_us = delay_us;
 }
 
-void launch_a2a_ce(const void*                  src,
-                   const std::vector<uint64_t>& peer_ptrs,
-                   const A2APlan&               plan,
-                   cudaStream_t                 xfer,
-                   int                          rank,
-                   cudaStream_t                 stream)
+namespace {
+
+void launch_a2a_ce_multi(const void* const*            srcs,
+                         int                            source_count,
+                         int64_t                        plane_bytes,
+                         const std::vector<uint64_t>&   peer_ptrs,
+                         const A2APlan&                 plan,
+                         cudaStream_t                   xfer,
+                         int                            rank,
+                         cudaStream_t                   stream)
 {
-    const int      ws        = static_cast<int>(peer_ptrs.size());
-    const uint8_t* src_bytes = static_cast<const uint8_t*>(src);
+    const int ws = static_cast<int>(peer_ptrs.size());
     // Fresh events every call -- do not hoist them onto the group. A shared event re-recorded
     // while earlier waits are still pending lets one of those waits resolve against a later record,
     // which makes the wait depend on the very stream it is blocking: a circular wait. Creating them
@@ -87,9 +90,15 @@ void launch_a2a_ce(const void*                  src,
     ULYSSES_CUDA_CHECK(cudaEventRecord(ready, stream));
 
     auto emit = [&](int p, cudaStream_t on) {
-        for (const CopyOp& op : plan.ops) {
-            if (op.peer == p) {
-                issue_copy(reinterpret_cast<uint8_t*>(peer_ptrs[p]) + op.dst_offset, src_bytes + op.src_offset, op, on);
+        for (int source = 0; source < source_count; ++source) {
+            const uint8_t* src_bytes = static_cast<const uint8_t*>(srcs[source]);
+            for (const CopyOp& op : plan.ops) {
+                if (op.peer == p) {
+                    issue_copy(reinterpret_cast<uint8_t*>(peer_ptrs[p]) + source * plane_bytes + op.dst_offset,
+                               src_bytes + op.src_offset,
+                               op,
+                               on);
+                }
             }
         }
     };
@@ -123,6 +132,30 @@ void launch_a2a_ce(const void*                  src,
         ULYSSES_CUDA_CHECK(cudaStreamWaitEvent(stream, done, 0));
     }
     // done and ready are destroyed here, in reverse declaration order, as they were by hand.
+}
+
+}  // namespace
+
+void launch_a2a_ce(const void*                  src,
+                   const std::vector<uint64_t>& peer_ptrs,
+                   const A2APlan&               plan,
+                   cudaStream_t                 xfer,
+                   int                          rank,
+                   cudaStream_t                 stream)
+{
+    const void* srcs[] = {src};
+    launch_a2a_ce_multi(srcs, 1, 0, peer_ptrs, plan, xfer, rank, stream);
+}
+
+void launch_a2a_qkv_ce(const std::array<const void*, 3>& srcs,
+                       const std::vector<uint64_t>&      peer_ptrs,
+                       const A2APlan&                    plan,
+                       int64_t                           plane_bytes,
+                       cudaStream_t                      xfer,
+                       int                               rank,
+                       cudaStream_t                      stream)
+{
+    launch_a2a_ce_multi(srcs.data(), static_cast<int>(srcs.size()), plane_bytes, peer_ptrs, plan, xfer, rank, stream);
 }
 
 }  // namespace ulysses

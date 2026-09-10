@@ -79,12 +79,21 @@ public:
                         const std::optional<std::vector<int64_t>>& seq_splits,
                         const std::optional<std::vector<int64_t>>& head_splits);
 
+    /// @brief Cached plan for the synchronous, even-sharded, three-source Q/K/V exchange.
+    const QKVA2APlan& qkv_plan(at::IntArrayRef sizes, at::ScalarType dtype);
+
     /// @brief This group's window for `role`, allocated on first use and grown when a call needs
     /// more than the last one did. COLLECTIVE when it allocates.
     const Window& window(WindowRole role, at::ScalarType dtype, int64_t numel);
 
     /// @brief A window the caller owns, for the zero-copy path. COLLECTIVE.
     at::Tensor make_output(at::IntArrayRef shape, at::ScalarType dtype, int64_t numel);
+
+    /// @brief Three contiguous views over one caller-owned symmetric allocation. COLLECTIVE.
+    std::vector<at::Tensor> make_qkv_output(at::IntArrayRef shape,
+                                           at::ScalarType  dtype,
+                                           int64_t         plane_numel,
+                                           int64_t         window_numel);
 
     /// @brief A window to LEND for this call's output: the peers write it, the result IS it, and
     /// nothing is copied out. COLLECTIVE when it allocates.
@@ -173,6 +182,7 @@ private:
     bool         destroyed_ = false;
 
     std::map<PlanKey, A2APlan>                           plans_;
+    std::map<PlanKey, QKVA2APlan>                        qkv_plans_;
     std::map<std::pair<int64_t, at::ScalarType>, Window> windows_;
     std::map<const void*, Window>                        owned_;  // handed to callers, by address
 

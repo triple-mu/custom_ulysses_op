@@ -127,6 +127,23 @@ def main() -> None:
             "must divide world_size",
             lambda: group.all_to_all_4d(odd),
         )
+        check.raises(
+            "QKV heads that do not divide",
+            "must divide world_size",
+            lambda: group.all_to_all_qkv_4d(odd, odd, odd),
+        )
+
+    # --- specialized synchronous Q/K/V ---------------------------------------------------
+    check.raises(
+        "QKV inputs with different shapes",
+        "k has shape",
+        lambda: group.all_to_all_qkv_4d(good, good[:, :-1], good),
+    )
+    check.raises(
+        "QKV out with two tensors",
+        "exactly Q, K and V",
+        lambda: group.all_to_all_qkv_4d(good, good, good, out=(good, good)),
+    )
 
     # --- an empty collective: window_numel would be 0, which is not an allocation ----------
     check.raises(
@@ -189,6 +206,11 @@ def main() -> None:
         lambda: group.all_to_all_4d(
             good.detach().requires_grad_(True), out=torch.empty(*want_shape, **kw16)
         ),
+    )
+    check.raises(
+        "a QKV call on an input that requires grad",
+        "does not support autograd",
+        lambda: group.all_to_all_qkv_4d(good.detach().requires_grad_(True), good, good),
     )
 
     # --- torch.vmap --------------------------------------------------------------------------

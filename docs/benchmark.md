@@ -321,6 +321,25 @@ ones on the machines both saw (B200 wan-720p: v0.1 BASE 1.193 / OURS 0.554, v0.2
 | Double-buffering the window to drop the opening barrier | Sound, but worth ~0.7% at the design point: it only helps the copying path, costs 2× window memory, and invalidates the premise of the one adversarial test. |
 | Cross-socket staging through pinned host memory | 2× the link bandwidth on an Intel PCIe machine, 10% on an AMD one — but it needs the receiver to pull, so it is a new transport with a second handshake. Not built; see [design.md](design.md). |
 
+## Separate Q/K/V versus packed CE
+
+`benchmark/bench_qkv.py` compares the v0.2.1 packed zero-copy collective with the synchronous
+three-source specialization. `packed_ce` starts with packed QKV and leaves it packed, so it is the
+transport-only floor. `packed_usable` includes `torch.cat` plus three post-unpack copies into
+contiguous tensors. `multi_source_ce` starts and ends with separate contiguous Q/K/V, transfers the
+same bytes with one barrier pair, and needs neither pass.
+
+The target command is:
+
+```bash
+torchrun --standalone --nproc_per_node=8 benchmark/bench_qkv.py \
+  --batch 1 --seq-local 36800 --heads 40 --head-dim 128 --dtype bfloat16
+```
+
+Use `--allow-non-nvlink` only to exercise the script on a topology the constructor normally
+refuses. Before reporting timings, it requires all ranks to pass per-plane `torch.equal`, raw-byte
+parity, contiguity, and a `+2` barrier-epoch check.
+
 ## What is not measured
 
 - **The zero-SM A/B on these machines.** `--mode zerosm` — a peer copy and a same-device copy of

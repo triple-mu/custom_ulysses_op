@@ -215,4 +215,34 @@ A2APlan build_plan(const A2ADims& dims, int mode, int64_t elem_size)
     return plan;
 }
 
+QKVA2APlan build_qkv_plan(const A2ADims& dims, int64_t elem_size)
+{
+    dims.validate();
+    const auto all_equal = [](const std::vector<int64_t>& values) {
+        return std::all_of(values.begin(), values.end(), [&](int64_t v) { return v == values.front(); });
+    };
+    if (!all_equal(dims.seq_splits) || !all_equal(dims.head_splits)) {
+        fail("all_to_all_qkv_4d requires even sequence and head shards");
+    }
+    if (dims.seq_splits.front() == 0 || dims.head_splits.front() == 0) {
+        fail("all_to_all_qkv_4d moves no data: sequence and head shards must be nonzero");
+    }
+
+    QKVA2APlan plan;
+    plan.tensor = build_plan(dims, kScatterHead, elem_size);
+    // With even shards every rank's output is the largest output, so the one-tensor window size is
+    // also the exact dense plane stride. Keep the equality explicit: changing build_plan's window
+    // layout must not silently turn the three views into overlapping regions.
+    plan.plane_numel = checked_mul(
+        checked_mul(checked_mul(dims.b, dims.seq_total(), "QKV plane size"), dims.head_splits[dims.rank],
+                    "QKV plane size"),
+        dims.d,
+        "QKV plane size");
+    if (plan.tensor.window_numel != plan.plane_numel) {
+        fail("internal QKV plan error: an even output does not fill one window plane");
+    }
+    plan.window_numel = checked_mul(3, plan.plane_numel, "QKV window size");
+    return plan;
+}
+
 }  // namespace ulysses

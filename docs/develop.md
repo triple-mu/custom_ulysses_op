@@ -65,6 +65,7 @@ torchrun --nproc_per_node=8 test/distributed/correctness.py
 | worker | what it asserts |
 |---|---|
 | `correctness` | bit-exact against `torch.distributed`: both modes, even and uneven shards, the three things `out=` can be, async, round trip, 20 rounds on one window, fp16 and bf16 in full plus a round trip in float32, both float8s and int8; that `_timed` moves the same bytes as the plain call, since it duplicates the transfer path rather than reusing it; the backward in both modes with the splits passed through **unswapped**; that `out=` comes back without a `grad_fn`; shape propagation under `FakeTensor`, forward-mode AD carrying the tangent, and double backward |
+| `qkv` | packed-CE `torch.equal` and raw-byte parity for the synchronous three-source path; three contiguous views over one backing; exactly two barrier epochs per call; repeated reuse, the copying form, and steady-state CUDA-graph capture/replay |
 | `validation` | that every documented rejection raises, with the right message, on every rank, and before the call's first handshake — including the aliasing guard |
 | `ce_ordering` | that a copy-engine payload is visible when the flag announcing it arrives — **and** that the test can still fail, by arming the fault itself on every run |
 | `cudagraph` | that a captured steady-state call replays bit-exact, with the device epoch advancing two per replay; an uncaptured run reports having checked NOTHING |

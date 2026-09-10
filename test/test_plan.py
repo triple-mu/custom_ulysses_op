@@ -37,6 +37,18 @@ def build_plan(b, d, rank, world_size, seq_splits, head_splits, mode, elem_size)
     }
 
 
+def build_qkv_plan(b, s_local, h_global, d, rank, world_size, elem_size):
+    output_shape, plane_numel, window_numel, ops = torch.ops.fast_ulysses.qkv_plan_debug(
+        b, s_local, h_global, d, rank, world_size, elem_size
+    )
+    return {
+        "output_shape": list(output_shape),
+        "plane_numel": int(plane_numel),
+        "window_numel": int(window_numel),
+        "ops": ops.numpy(),
+    }
+
+
 def apply_ops(ops, src, dst):
     for (
         _peer,
@@ -66,6 +78,21 @@ def run_plan(inputs, plans):
         src = inputs[src_rank].reshape(-1).view(np.uint8)
         for op in plan["ops"]:
             apply_ops([op], src, windows[op[0]])
+    return windows
+
+
+def run_qkv_plan(inputs, plans):
+    """Replay three source pointers into three dense planes of each simulated window."""
+    elem_size = inputs[0][0].dtype.itemsize
+    windows = [np.zeros(p["window_numel"] * elem_size, dtype=np.uint8) for p in plans]
+    for src_rank, plan in enumerate(plans):
+        plane_bytes = plan["plane_numel"] * elem_size
+        for plane, tensor in enumerate(inputs[src_rank]):
+            src = tensor.reshape(-1).view(np.uint8)
+            for op in plan["ops"]:
+                shifted = op.copy()
+                shifted[2] += plane * plane_bytes
+                apply_ops([shifted], src, windows[op[0]])
     return windows
 
 
@@ -156,6 +183,67 @@ def test_even(world_size, b, mode):
     # Even splits are the case where the window is not just the same SIZE on every rank (check()
     # asserts that everywhere) but holds the same SHAPE.
     assert {tuple(p["output_shape"]) for p in plans} == {tuple(plans[0]["output_shape"])}
+
+
+@pytest.mark.parametrize("world_size", [1, 2, 4, 8])
+@pytest.mark.parametrize("b", [1, 3])
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.int8])
+def test_qkv_even_three_dense_planes(world_size, b, dtype):
+    """Three sources reuse one plan and land as Q/K/V-contiguous backing regions."""
+    s_local, h_local, d = 5, 2, 4
+    h_global = h_local * world_size
+    elem_size = np.dtype(dtype).itemsize
+    per_plane_inputs = [
+        make_inputs(b, d, [s_local] * world_size, [h_local] * world_size, SCATTER_HEAD, dtype)
+        for _ in range(3)
+    ]
+    # Give Q/K/V disjoint value ranges; otherwise a destination-plane swap could compare equal.
+    source_numel = b * s_local * h_global * d
+    inputs = []
+    for rank in range(world_size):
+        inputs.append(
+            tuple(
+                (per_plane_inputs[plane][rank].astype(np.int64) + plane * 7 * source_numel)
+                .astype(dtype)
+                .reshape(per_plane_inputs[plane][rank].shape)
+                for plane in range(3)
+            )
+        )
+    plans = [
+        build_qkv_plan(b, s_local, h_global, d, rank, world_size, elem_size)
+        for rank in range(world_size)
+    ]
+    windows = run_qkv_plan(inputs, plans)
+
+    for rank, plan in enumerate(plans):
+        assert plan["output_shape"] == [b, s_local * world_size, h_local, d]
+        assert plan["plane_numel"] == int(np.prod(plan["output_shape"]))
+        assert plan["window_numel"] == 3 * plan["plane_numel"]
+        plane_bytes = plan["plane_numel"] * elem_size
+        for plane in range(3):
+            got = windows[rank][plane * plane_bytes : (plane + 1) * plane_bytes]
+            got = got.view(dtype).reshape(plan["output_shape"])
+            expected = reference_scatter_head(
+                [inputs[src_rank][plane] for src_rank in range(world_size)], [h_local] * world_size
+            )[rank]
+            np.testing.assert_array_equal(got, expected, err_msg=f"rank {rank} plane {plane}")
+
+
+def test_qkv_target_geometry_plan_only():
+    plan = build_qkv_plan(1, 36800, 40, 128, 0, 8, 2)
+    assert plan["output_shape"] == [1, 294400, 5, 128]
+    assert plan["plane_numel"] == 188_416_000
+    assert plan["window_numel"] == 565_248_000
+    assert plan["ops"].shape == (8, 10)
+
+
+@pytest.mark.parametrize(
+    "s_local, h_global, world_size, message",
+    [(5, 10, 4, "must divide"), (0, 8, 4, "moves no data"), (5, 0, 4, "moves no data")],
+)
+def test_qkv_invalid_even_geometry_rejected(s_local, h_global, world_size, message):
+    with pytest.raises(Exception, match=message):
+        build_qkv_plan(1, s_local, h_global, 8, 0, world_size, 2)
 
 
 @pytest.mark.parametrize("mode", [SCATTER_HEAD, GATHER_HEAD])

@@ -59,9 +59,24 @@ struct A2APlan {
     std::vector<CopyOp> ops;  // what THIS rank sends; ops[i].peer says where
 };
 
+// The specialized scatter-head exchange for three independent, identically-shaped Q/K/V
+// tensors. The one-tensor addressing is reused three times, with each destination shifted by
+// plane_numel elements. Even geometry makes plane_numel identical on every rank, so those shifts
+// name the same three dense regions in every symmetric allocation.
+struct QKVA2APlan {
+    A2APlan tensor;
+    int64_t plane_numel  = 0;  // one dense [b, s_global, h_local, d] result
+    int64_t window_numel = 0;  // three planes in one symmetric allocation
+};
+
 // One plan serves both entry points: `ops` covers all world_size destinations, so this rank's own
 // share travels through the window like every peer's -- which is what the zero-copy path needs, the
 // window BEING the caller's output, and what makes the copying path's copy-out one flat copy.
 A2APlan build_plan(const A2ADims& dims, int mode, int64_t elem_size);
+
+// Build the three-source mode-0 plan. Unlike build_plan's general uneven geometry, this requires
+// equal sequence and head splits: a rank-independent plane stride is what lets Q, K and V be
+// individually contiguous views of one backing allocation with no unpack pass.
+QKVA2APlan build_qkv_plan(const A2ADims& dims, int64_t elem_size);
 
 }  // namespace ulysses

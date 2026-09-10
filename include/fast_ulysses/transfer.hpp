@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <fast_ulysses/a2a_plan.hpp>
+#include <array>
 #include <vector>
 
 namespace ulysses {
@@ -33,6 +34,20 @@ void launch_a2a_ce(const void*                  src,
                    cudaStream_t                 xfer,
                    int                          rank,
                    cudaStream_t                 stream);
+
+/// @brief Issue one scatter-head exchange from three independent Q/K/V source pointers.
+///
+/// The same plan is replayed for each source, with destination offsets shifted by
+/// `plane_bytes`. All copies share one ready event, one transfer-stream join, and therefore the
+/// opening/closing barrier pair owned by the caller. The destination is three dense planes in one
+/// symmetric window, so each returned tensor is contiguous without packing or unpacking.
+void launch_a2a_qkv_ce(const std::array<const void*, 3>& srcs,
+                       const std::vector<uint64_t>&      peer_ptrs,
+                       const A2APlan&                    plan,
+                       int64_t                           plane_bytes,
+                       cudaStream_t                      xfer,
+                       int                               rank,
+                       cudaStream_t                      stream);
 
 /// @brief Barrier across the group, over P2P-accessible flags.
 ///

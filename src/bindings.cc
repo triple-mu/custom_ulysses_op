@@ -618,6 +618,280 @@ at::Tensor empty_output(const c10::intrusive_ptr<UlyssesGroup>&    group,
     return group->make_output(plan.output_shape, input.scalar_type(), plan.window_numel);
 }
 
+namespace {
+
+using TensorTriplet = std::array<at::Tensor, 3>;
+
+struct QKVCall {
+    TensorTriplet       x;
+    TensorTriplet       output;
+    const QKVA2APlan*   plan          = nullptr;
+    const Window*       win           = nullptr;
+    bool                out_is_window = false;
+};
+
+void check_qkv_geometry(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v)
+{
+    for (const auto& named : {std::make_pair("k", &k), std::make_pair("v", &v)}) {
+        const at::Tensor& tensor = *named.second;
+        TORCH_CHECK(tensor.device() == q.device(), named.first, " is on ", tensor.device(), ", expected ", q.device());
+        TORCH_CHECK(tensor.scalar_type() == q.scalar_type(),
+                    named.first,
+                    " has dtype ",
+                    tensor.scalar_type(),
+                    ", expected ",
+                    q.scalar_type());
+        TORCH_CHECK(tensor.sizes() == q.sizes(),
+                    named.first,
+                    " has shape ",
+                    tensor.sizes(),
+                    ", expected ",
+                    q.sizes());
+    }
+}
+
+QKVCall prepare_qkv(const c10::intrusive_ptr<UlyssesGroup>& group,
+                    const at::Tensor&                       q,
+                    const at::Tensor&                       k,
+                    const at::Tensor&                       v,
+                    const std::optional<TensorTriplet>&     out)
+{
+    group->check_alive();
+    group->prune_owned();
+    require_cuda(q);
+    require_cuda(k);
+    require_cuda(v);
+    require_group_device(*group, q);
+    check_qkv_geometry(q, k, v);
+    require_group_device(*group, k);
+    require_group_device(*group, v);
+    TORCH_CHECK(!(at::GradMode::is_enabled() && (q.requires_grad() || k.requires_grad() || v.requires_grad()))
+                    && !q._fw_grad(0).defined() && !k._fw_grad(0).defined() && !v._fw_grad(0).defined(),
+                "all_to_all_qkv_4d does not support autograd; use three all_to_all_4d calls when gradients are needed");
+
+    QKVCall call;
+    call.x    = {q.contiguous(), k.contiguous(), v.contiguous()};
+    call.plan = &group->qkv_plan(call.x[0].sizes(), call.x[0].scalar_type());
+    const int64_t plane_bytes = call.plan->plane_numel * call.x[0].element_size();
+
+    if (out.has_value()) {
+        call.output = *out;
+        for (int plane = 0; plane < 3; ++plane) {
+            const at::Tensor& tensor = call.output[plane];
+            TORCH_CHECK(tensor.is_cuda() && tensor.is_contiguous(),
+                        "out[",
+                        plane,
+                        "] must be a contiguous CUDA tensor");
+            TORCH_CHECK(tensor.device() == q.device(),
+                        "out[",
+                        plane,
+                        "] is on ",
+                        tensor.device(),
+                        ", expected ",
+                        q.device());
+            TORCH_CHECK(tensor.scalar_type() == q.scalar_type(),
+                        "out[",
+                        plane,
+                        "] has dtype ",
+                        tensor.scalar_type(),
+                        ", expected ",
+                        q.scalar_type());
+            TORCH_CHECK(tensor.sizes() == at::IntArrayRef(call.plan->tensor.output_shape),
+                        "out[",
+                        plane,
+                        "] has shape ",
+                        tensor.sizes(),
+                        ", expected ",
+                        at::IntArrayRef(call.plan->tensor.output_shape));
+        }
+
+        // empty_qkv_output lays the three views at exact plane strides in one owned window. The
+        // first view starts at the allocation base, which is the key window_of() uses.
+        const Window* owned = group->window_of(call.output[0]);
+        bool          exact = owned != nullptr && owned->tensor.nbytes() >= 3 * plane_bytes;
+        if (exact) {
+            const auto* base = static_cast<const uint8_t*>(call.output[0].data_ptr());
+            for (int plane = 1; plane < 3; ++plane) {
+                exact = exact && call.output[plane].data_ptr() == base + plane * plane_bytes;
+            }
+        }
+        if (exact) {
+            call.win           = owned;
+            call.out_is_window = true;
+        }
+    }
+    else {
+        for (at::Tensor& tensor : call.output) {
+            tensor = at::empty(call.plan->tensor.output_shape, q.options());
+        }
+    }
+
+    // Plain outputs are supported, but they must be disjoint: the three post-window flat copies
+    // run in Q/K/V order and overlapping destinations would silently overwrite one another.
+    for (int a = 0; a < 3; ++a) {
+        for (int b = a + 1; b < 3; ++b) {
+            TORCH_CHECK(!intervals_overlap(call.output[a].data_ptr(),
+                                           call.output[a].nbytes(),
+                                           call.output[b].data_ptr(),
+                                           call.output[b].nbytes()),
+                        "out[",
+                        a,
+                        "] overlaps out[",
+                        b,
+                        "]; Q, K and V outputs must be disjoint");
+        }
+    }
+
+    if (call.win == nullptr) {
+        call.win = &group->window(kSyncWindow, q.scalar_type(), call.plan->window_numel);
+    }
+    const void*   base  = reinterpret_cast<const void*>(call.win->peer_ptrs[group->rank()]);
+    const int64_t bytes = call.win->tensor.nbytes();
+    for (int plane = 0; plane < 3; ++plane) {
+        TORCH_CHECK(!intervals_overlap(call.x[plane].data_ptr(), call.x[plane].nbytes(), base, bytes),
+                    "input ",
+                    "qkv"[plane],
+                    " overlaps the window this call fills");
+        if (!call.out_is_window) {
+            TORCH_CHECK(!intervals_overlap(call.output[plane].data_ptr(), call.output[plane].nbytes(), base, bytes),
+                        "out[",
+                        plane,
+                        "] overlaps the window this call fills without being its exact Q/K/V view");
+        }
+    }
+    return call;
+}
+
+void transfer_qkv_on_stream(const c10::intrusive_ptr<UlyssesGroup>& group,
+                            const QKVCall&                          call,
+                            cudaStream_t                            stream)
+{
+    const int rank = static_cast<int>(group->rank());
+    fast_barrier(stream, call.win->flag_ptrs, rank);
+    const std::array<const void*, 3> srcs = {
+        call.x[0].data_ptr(), call.x[1].data_ptr(), call.x[2].data_ptr()};
+    launch_a2a_qkv_ce(srcs,
+                      call.win->peer_ptrs,
+                      call.plan->tensor,
+                      call.plan->plane_numel * call.x[0].element_size(),
+                      group->xfer_stream(),
+                      rank,
+                      stream);
+    fast_barrier(stream, call.win->flag_ptrs, rank);
+}
+
+std::vector<at::Tensor> qkv_outputs(const QKVCall& call)
+{
+    return {call.output[0], call.output[1], call.output[2]};
+}
+
+}  // namespace
+
+std::vector<at::Tensor> all_to_all_qkv_4d(const c10::intrusive_ptr<UlyssesGroup>& group,
+                                          const at::Tensor&                       q,
+                                          const at::Tensor&                       k,
+                                          const at::Tensor&                       v)
+{
+    require_cuda(q);
+    const at::cuda::CUDAGuard guard(q.device());
+    const QKVCall             call = prepare_qkv(group, q, k, v, std::nullopt);
+    cudaStream_t              stream = at::cuda::getCurrentCUDAStream();
+    transfer_qkv_on_stream(group, call, stream);
+    const auto* base = reinterpret_cast<const uint8_t*>(call.win->peer_ptrs[group->rank()]);
+    const int64_t plane_bytes = call.plan->plane_numel * q.element_size();
+    for (int plane = 0; plane < 3; ++plane) {
+        ULYSSES_CUDA_CHECK(cudaMemcpyAsync(call.output[plane].data_ptr(),
+                                           base + plane * plane_bytes,
+                                           static_cast<size_t>(plane_bytes),
+                                           cudaMemcpyDeviceToDevice,
+                                           stream));
+    }
+    return qkv_outputs(call);
+}
+
+void all_to_all_qkv_4d_out(const c10::intrusive_ptr<UlyssesGroup>& group,
+                           const at::Tensor&                       q,
+                           const at::Tensor&                       k,
+                           const at::Tensor&                       v,
+                           const at::Tensor&                       out_q,
+                           const at::Tensor&                       out_k,
+                           const at::Tensor&                       out_v)
+{
+    require_cuda(q);
+    const at::cuda::CUDAGuard guard(q.device());
+    const QKVCall call = prepare_qkv(group, q, k, v, TensorTriplet{out_q, out_k, out_v});
+    cudaStream_t  stream = at::cuda::getCurrentCUDAStream();
+    transfer_qkv_on_stream(group, call, stream);
+    if (!call.out_is_window) {
+        const auto* base = reinterpret_cast<const uint8_t*>(call.win->peer_ptrs[group->rank()]);
+        const int64_t plane_bytes = call.plan->plane_numel * q.element_size();
+        for (int plane = 0; plane < 3; ++plane) {
+            ULYSSES_CUDA_CHECK(cudaMemcpyAsync(call.output[plane].data_ptr(),
+                                               base + plane * plane_bytes,
+                                               static_cast<size_t>(plane_bytes),
+                                               cudaMemcpyDeviceToDevice,
+                                               stream));
+        }
+    }
+}
+
+std::vector<at::Tensor> all_to_all_qkv_4d_meta(const c10::intrusive_ptr<UlyssesGroup>& group,
+                                               const at::Tensor&                       q,
+                                               const at::Tensor&                       k,
+                                               const at::Tensor&                       v)
+{
+    check_qkv_geometry(q, k, v);
+    const QKVA2APlan& plan = group->qkv_plan(q.sizes(), q.scalar_type());
+    return {at::empty(plan.tensor.output_shape, q.options()),
+            at::empty(plan.tensor.output_shape, q.options()),
+            at::empty(plan.tensor.output_shape, q.options())};
+}
+
+void all_to_all_qkv_4d_out_meta(const c10::intrusive_ptr<UlyssesGroup>& group,
+                                const at::Tensor&                       q,
+                                const at::Tensor&                       k,
+                                const at::Tensor&                       v,
+                                const at::Tensor&                       out_q,
+                                const at::Tensor&                       out_k,
+                                const at::Tensor&                       out_v)
+{
+    const auto expected = all_to_all_qkv_4d_meta(group, q, k, v);
+    const TensorTriplet out = {out_q, out_k, out_v};
+    for (int plane = 0; plane < 3; ++plane) {
+        TORCH_CHECK(out[plane].scalar_type() == q.scalar_type(),
+                    "out[",
+                    plane,
+                    "] has dtype ",
+                    out[plane].scalar_type(),
+                    ", expected ",
+                    q.scalar_type());
+        TORCH_CHECK(out[plane].sizes() == expected[plane].sizes(),
+                    "out[",
+                    plane,
+                    "] has shape ",
+                    out[plane].sizes(),
+                    ", expected ",
+                    expected[plane].sizes());
+    }
+}
+
+std::vector<at::Tensor> empty_qkv_output(const c10::intrusive_ptr<UlyssesGroup>& group, const at::Tensor& like)
+{
+    require_cuda(like);
+    require_group_device(*group, like);
+    const at::cuda::CUDAGuard guard(like.device());
+    const QKVA2APlan&         plan = group->qkv_plan(like.sizes(), like.scalar_type());
+    return group->make_qkv_output(
+        plan.tensor.output_shape, like.scalar_type(), plan.plane_numel, plan.window_numel);
+}
+
+std::vector<at::Tensor> empty_qkv_output_meta(const c10::intrusive_ptr<UlyssesGroup>&, const at::Tensor&)
+{
+    TORCH_CHECK(false,
+                "empty_qkv_output is a collective allocation and cannot be traced: allocate it "
+                "eagerly outside the traced region and pass the three buffers with out=");
+}
+
 // Benchmark-only: the copying call with CUDA events between its stages, strictly ordered on one
 // stream so they sum to the whole call. `transfer` covers the peer copies plus this rank's own
 // share, which runs on the caller's stream underneath them and so cannot be timed apart.
@@ -761,6 +1035,34 @@ TORCH_LIBRARY(fast_ulysses, m)
     m.impl("empty_output", c10::DispatchKey::Autograd, torch::CppFunction::makeFallthrough());
     // The loop would rendezvous once per batch element, which is the same hang with an extra way in.
     refuse_batching("empty_output");
+
+    // Three independent source pointers, one barrier pair, and one three-plane backing window.
+    // Specialized to the mode-0/even MHA path; no split or mode arguments are intentionally
+    // exposed, so all ranks derive the same plane stride from the input geometry.
+    m.def("all_to_all_qkv_4d(__torch__.torch.classes.fast_ulysses.UlyssesGroup group, "
+          "Tensor q, Tensor k, Tensor v) -> Tensor[]");
+    m.impl("all_to_all_qkv_4d", c10::DispatchKey::CompositeExplicitAutograd, &ulysses::all_to_all_qkv_4d);
+    // The specialized inference path has no three-tensor backward. Registering the real function
+    // on Autograd makes it raise before its first barrier instead of falling through and silently
+    // dropping gradients.
+    m.impl("all_to_all_qkv_4d", c10::DispatchKey::Autograd, &ulysses::all_to_all_qkv_4d);
+    m.impl("all_to_all_qkv_4d", c10::DispatchKey::Meta, &ulysses::all_to_all_qkv_4d_meta);
+    refuse_batching("all_to_all_qkv_4d");
+
+    m.def("all_to_all_qkv_4d_out(__torch__.torch.classes.fast_ulysses.UlyssesGroup group, "
+          "Tensor q, Tensor k, Tensor v, Tensor(a!) out_q, Tensor(b!) out_k, Tensor(c!) out_v) -> ()");
+    m.impl("all_to_all_qkv_4d_out",
+           c10::DispatchKey::CompositeExplicitAutograd,
+           &ulysses::all_to_all_qkv_4d_out);
+    m.impl("all_to_all_qkv_4d_out", c10::DispatchKey::Autograd, &ulysses::all_to_all_qkv_4d_out);
+    m.impl("all_to_all_qkv_4d_out", c10::DispatchKey::Meta, &ulysses::all_to_all_qkv_4d_out_meta);
+    refuse_batching("all_to_all_qkv_4d_out");
+
+    m.def("empty_qkv_output(__torch__.torch.classes.fast_ulysses.UlyssesGroup group, Tensor like) -> Tensor[]");
+    m.impl("empty_qkv_output", c10::DispatchKey::CompositeExplicitAutograd, &ulysses::empty_qkv_output);
+    m.impl("empty_qkv_output", c10::DispatchKey::Meta, &ulysses::empty_qkv_output_meta);
+    m.impl("empty_qkv_output", c10::DispatchKey::Autograd, torch::CppFunction::makeFallthrough());
+    refuse_batching("empty_qkv_output");
 
     m.def("all_to_all_4d_timed(__torch__.torch.classes.fast_ulysses.UlyssesGroup group, "
           "Tensor input, int mode, int[]? seq_splits=None, int[]? head_splits=None) "

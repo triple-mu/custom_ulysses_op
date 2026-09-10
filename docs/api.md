@@ -102,6 +102,39 @@ shape not the output's; `x` overlapping the window, or `out` partially overlappi
 
 `world_size` outside `[1, 8]` is refused by the constructor, so no call reaches it.
 
+## `all_to_all_qkv_4d(q, k, v, *, out=None) -> tuple[Tensor, Tensor, Tensor]`
+
+A synchronous, inference-only specialization of mode 0 for separate Q, K and V tensors. All three
+inputs must have the same `(b, s_local, n_global, d)` shape, dtype and device; sequence and heads
+are evenly sharded and `n_global % ws == 0`. The ordinary dtype, 16-byte head alignment, topology,
+window-lifecycle and collective ordering contracts apply.
+
+The implementation passes **three source pointers** to one CE launch. It reuses the mode-0 pitched
+plan three times, shifting each destination by one dense output plane. One symmetric allocation is
+laid out as `[all Q][all K][all V]`, so each result is independently contiguous. The three transfers
+share exactly one opening and one closing barrier epoch.
+
+- With `out=group.empty_qkv_output(q)`, peers write the three returned views directly: no
+  `torch.cat`, copy-out, split, or post-unpack contiguous copy.
+- With `out=None`, three ordinary caller-owned tensors are returned, at the cost of three flat
+  copies from the internal window.
+- A three-tensor plain `out` is also accepted and takes those same flat copies.
+
+The operation intentionally has no async or uneven-split form yet. It is not differentiable and
+raises before its opening barrier if any input requires a gradient. Use the regular
+`all_to_all_4d` calls when gradients or uneven shards are required.
+
+The zero-copy form is CUDA-graph capturable under the same rule as `all_to_all_4d`: allocate the
+output and warm the exact shape once outside capture, then capture calls with the fixed `out`.
+Every replay advances the device-resident epoch by two. This is CUDA graph capture, not
+`torch.compile`; Dynamo still graph-breaks on the torchbind group object.
+
+## `empty_qkv_output(like) -> tuple[Tensor, Tensor, Tensor]`
+
+Collectively allocate the caller-owned symmetric backing for `all_to_all_qkv_4d`. The tuple holds
+three disjoint, contiguous views with byte offsets `0`, `plane_bytes`, and `2 * plane_bytes` into
+the same storage. Allocate once outside the loop and reuse it as `out=`. It may outlive the group.
+
 ## `all_to_all_4d_async(x, *, mode=0, out=None, seq_splits=None, head_splits=None, lend=False)`
 
 The same call on the group's high-priority comm stream, returning immediately.

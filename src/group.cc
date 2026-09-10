@@ -195,6 +195,28 @@ const A2APlan& UlyssesGroup::plan(at::IntArrayRef                            siz
         .first->second;
 }
 
+const QKVA2APlan& UlyssesGroup::qkv_plan(at::IntArrayRef sizes, at::ScalarType dtype)
+{
+    PlanKey key;
+    key.sizes = sizes.vec();
+    key.mode  = kScatterHead;
+    key.dtype = dtype;
+
+    auto it = qkv_plans_.find(key);
+    if (it != qkv_plans_.end()) {
+        return it->second;
+    }
+    if (qkv_plans_.size() >= 512) {
+        qkv_plans_.clear();
+    }
+    // No split lists is deliberately the even special case. make_dims owns the public tensor,
+    // dtype, alignment and H % world_size checks; build_qkv_plan pins the three-plane layout.
+    const A2ADims dims = make_dims(sizes, dtype, kScatterHead, world_size_, rank_, std::nullopt, std::nullopt);
+    return qkv_plans_
+        .emplace(std::move(key), build_qkv_plan(dims, static_cast<int64_t>(c10::elementSize(dtype))))
+        .first->second;
+}
+
 void UlyssesGroup::prune_owned()
 {
     // The caller's buffer is a view over the window's storage, so a use count of one means we are
@@ -307,6 +329,29 @@ at::Tensor UlyssesGroup::make_output(at::IntArrayRef shape, at::ScalarType dtype
     prune_owned();  // before allocating, so a released buffer's memory can be reused right here
     Window     win = allocate(numel, dtype);
     at::Tensor out = win.tensor.narrow(0, 0, c10::multiply_integers(shape)).view(shape);
+    owned_.emplace(win.tensor.data_ptr(), std::move(win));
+    return out;
+}
+
+std::vector<at::Tensor> UlyssesGroup::make_qkv_output(at::IntArrayRef shape,
+                                                       at::ScalarType  dtype,
+                                                       int64_t         plane_numel,
+                                                       int64_t         window_numel)
+{
+    check_alive();
+    prune_owned();
+    TORCH_CHECK(window_numel == 3 * plane_numel,
+                "internal QKV output error: window has ",
+                window_numel,
+                " elements for three ",
+                plane_numel,
+                "-element planes");
+    Window                  win = allocate(window_numel, dtype);
+    std::vector<at::Tensor> out;
+    out.reserve(3);
+    for (int64_t plane = 0; plane < 3; ++plane) {
+        out.push_back(win.tensor.narrow(0, plane * plane_numel, plane_numel).view(shape));
+    }
     owned_.emplace(win.tensor.data_ptr(), std::move(win));
     return out;
 }
@@ -472,6 +517,7 @@ void UlyssesGroup::destroy()
     }
     staging_.clear();
     plans_.clear();
+    qkv_plans_.clear();
     windows_.clear();
     // Lent windows behave like owned ones here, and like them a result the caller still holds stays
     // alive through its own storage reference; dropping the pools releases only the rest.

@@ -52,6 +52,7 @@ def _nprocs() -> list[int]:
     "worker",
     [
         "correctness.py",
+        "qkv.py",
         "validation.py",
         "ce_ordering.py",
         "cudagraph.py",

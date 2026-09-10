@@ -148,6 +148,39 @@ class UlyssesGroup:
         )
         return out
 
+    def all_to_all_qkv_4d(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | list[torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Scatter heads and gather sequence for separate Q, K and V tensors in one CE epoch.
+
+        All three inputs have the same even-sharded ``(b, s_local, n_global, d)`` geometry. The
+        transport reads three source pointers directly; it does not pack with ``torch.cat``.
+
+        ``out=empty_qkv_output(q)`` is the intended steady-state path: Q, K and V are three fully
+        contiguous views over one symmetric allocation, and peers write them in place. There is no
+        copy-out or post-unpack copy. A plain three-tensor ``out`` is accepted but incurs one flat
+        copy per tensor from the internal window. Synchronous and inference-only.
+        """
+        if torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
+            raise RuntimeError(
+                "all_to_all_qkv_4d does not support autograd; use three all_to_all_4d calls when "
+                "gradients are needed"
+            )
+        if out is None:
+            result = torch.ops.fast_ulysses.all_to_all_qkv_4d(self._handle, q, k, v)
+            return result[0], result[1], result[2]
+        if len(out) != 3:
+            raise ValueError(f"out must contain exactly Q, K and V tensors, got {len(out)}")
+        torch.ops.fast_ulysses.all_to_all_qkv_4d_out(
+            self._handle, q, k, v, out[0], out[1], out[2]
+        )
+        return out[0], out[1], out[2]
+
     def all_to_all_4d_async(
         self,
         x: torch.Tensor,
@@ -247,6 +280,18 @@ class UlyssesGroup:
         call overwrites it.
         """
         return torch.ops.fast_ulysses.empty_output(self._handle, x, mode, seq_splits, head_splits)
+
+    def empty_qkv_output(
+        self, like: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Allocate the zero-copy output for :meth:`all_to_all_qkv_4d`.
+
+        The returned Q, K and V tensors are contiguous, disjoint views over one symmetric backing.
+        Allocate collectively outside the loop, then reuse the tuple as ``out=``. Like
+        ``empty_output``, the allocation belongs to the caller and may outlive this group.
+        """
+        result = torch.ops.fast_ulysses.empty_qkv_output(self._handle, like)
+        return result[0], result[1], result[2]
 
     def _timed(
         self,

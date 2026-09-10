@@ -14,6 +14,26 @@ namespace {
 // peer, src_off, dst_off, src_pitch, dst_pitch, width, rows, depth, src_slice, dst_slice
 constexpr int64_t kOpFields = 10;
 
+at::Tensor copy_ops_debug(const std::vector<CopyOp>& plan_ops)
+{
+    at::Tensor ops =
+        at::empty({static_cast<int64_t>(plan_ops.size()), kOpFields}, at::TensorOptions().dtype(at::kLong));
+    auto a = ops.accessor<int64_t, 2>();
+    for (size_t i = 0; i < plan_ops.size(); ++i) {
+        a[i][0] = plan_ops[i].peer;
+        a[i][1] = plan_ops[i].src_offset;
+        a[i][2] = plan_ops[i].dst_offset;
+        a[i][3] = plan_ops[i].src_pitch;
+        a[i][4] = plan_ops[i].dst_pitch;
+        a[i][5] = plan_ops[i].width;
+        a[i][6] = plan_ops[i].rows;
+        a[i][7] = plan_ops[i].depth;
+        a[i][8] = plan_ops[i].src_slice;
+        a[i][9] = plan_ops[i].dst_slice;
+    }
+    return ops;
+}
+
 std::tuple<std::vector<int64_t>, int64_t, at::Tensor> a2a_plan_debug(int64_t              b,
                                                                      int64_t              d,
                                                                      int64_t              rank,
@@ -33,22 +53,32 @@ std::tuple<std::vector<int64_t>, int64_t, at::Tensor> a2a_plan_debug(int64_t    
 
     const A2APlan plan = build_plan(dims, static_cast<int>(mode), elem_size);
 
-    at::Tensor ops =
-        at::empty({static_cast<int64_t>(plan.ops.size()), kOpFields}, at::TensorOptions().dtype(at::kLong));
-    auto a = ops.accessor<int64_t, 2>();
-    for (size_t i = 0; i < plan.ops.size(); ++i) {
-        a[i][0] = plan.ops[i].peer;
-        a[i][1] = plan.ops[i].src_offset;
-        a[i][2] = plan.ops[i].dst_offset;
-        a[i][3] = plan.ops[i].src_pitch;
-        a[i][4] = plan.ops[i].dst_pitch;
-        a[i][5] = plan.ops[i].width;
-        a[i][6] = plan.ops[i].rows;
-        a[i][7] = plan.ops[i].depth;
-        a[i][8] = plan.ops[i].src_slice;
-        a[i][9] = plan.ops[i].dst_slice;
-    }
-    return {plan.output_shape, plan.window_numel, ops};
+    return {plan.output_shape, plan.window_numel, copy_ops_debug(plan.ops)};
+}
+
+std::tuple<std::vector<int64_t>, int64_t, int64_t, at::Tensor> qkv_plan_debug(int64_t b,
+                                                                              int64_t s_local,
+                                                                              int64_t h_global,
+                                                                              int64_t d,
+                                                                              int64_t rank,
+                                                                              int64_t world_size,
+                                                                              int64_t elem_size)
+{
+    TORCH_CHECK(h_global >= 0 && world_size > 0 && h_global % world_size == 0,
+                "fast_ulysses: h_global must divide world_size, got ",
+                h_global,
+                " and ",
+                world_size);
+    A2ADims dims;
+    dims.b           = b;
+    dims.d           = d;
+    dims.rank        = static_cast<int>(rank);
+    dims.world_size  = static_cast<int>(world_size);
+    dims.seq_splits.assign(static_cast<size_t>(world_size), s_local);
+    dims.head_splits.assign(static_cast<size_t>(world_size), h_global / world_size);
+
+    const QKVA2APlan plan = build_qkv_plan(dims, elem_size);
+    return {plan.tensor.output_shape, plan.plane_numel, plan.window_numel, copy_ops_debug(plan.tensor.ops)};
 }
 
 }  // namespace
@@ -59,4 +89,7 @@ TORCH_LIBRARY_FRAGMENT(fast_ulysses, m)
     m.def("a2a_plan_debug(int b, int d, int rank, int world_size, int[] seq_splits, "
           "int[] head_splits, int mode, int elem_size) -> (int[], int, Tensor)",
           &ulysses::a2a_plan_debug);
+    m.def("qkv_plan_debug(int b, int s_local, int h_global, int d, int rank, int world_size, "
+          "int elem_size) -> (int[], int, int, Tensor)",
+          &ulysses::qkv_plan_debug);
 }
